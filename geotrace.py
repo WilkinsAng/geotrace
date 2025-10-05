@@ -2,6 +2,9 @@ import socket
 import struct
 import sys
 import time
+import select
+
+import json, ipaddress
 
 
 # checksum functions needed for calculation checksum, taken from https://gist.github.com/anuflo/03318d9204bedc349f840175e46823f4
@@ -71,6 +74,13 @@ def get_outbound_ip():
     finally:
         s.close()
 
+def get_ephemeral_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(('', 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
 def parse_ip_header(pkt):
     vihl, tos, tot, ident, frag, ttl, proto, ck, src, dst = struct.unpack_from('!BBHHHBBH4s4s', pkt)
     return {
@@ -89,15 +99,37 @@ def parse_icmp_header(pkt):
         'others': icmp_rest
     }
 
-def parse_tcp_header(pkt):
-    src_port, dst_port, seq_no, ack_no = struct.unpack_from('!HHLL', pkt)
+def parse_tcp_header(pkt): # 8 bytes only
+    src_port, dst_port, seq_no = struct.unpack_from('!HHL', pkt)
 
     return {
         'src_port': src_port,
         'dst_port': dst_port,
         'seq_no': seq_no,
-        'ack_no': ack_no
     }
+
+def parse_full_tcp_header(pkt):
+    sport, dport, seq, ack, doff_res, flags, win, chk, urg = struct.unpack_from('!HHLLBBHHH', pkt)
+    hdrlen = (doff_res >> 4) * 4
+    return {'src_port': sport, 'dst_port': dport, 'seq': seq, 'ack': ack,
+            'flags': flags, 'window': win, 'checksum': chk, 'urg_ptr': urg,
+            'header_len': hdrlen}
+
+def is_matching_pkt(rcv_src_ip, sent_src_ip, rcv_dest_ip, sent_dest_ip,
+                           rcv_src_port, sent_src_port, rec_dest_port, sent_dest_port):
+    return (rcv_src_ip == sent_src_ip and rcv_dest_ip == sent_dest_ip
+            and rcv_src_port == sent_src_port and rec_dest_port == sent_dest_port)
+
+def recv_one_reply(recv_icmp_sock, recv_tcp_sock, deadline):
+    # wait until either socket is readable, or timeout
+    timeout = max(0.0, deadline - time.monotonic())
+    rlist, _, _ = select.select([recv_icmp_sock, recv_tcp_sock], [], [], timeout)
+    if not rlist:
+        return ('timeout', None)
+
+    sock = rlist[0]
+    pkt, addr = sock.recvfrom(65535)
+    return ('icmp', pkt) if sock is recv_icmp_sock else ('tcp', pkt)
 
 def print_info(ip, rtt_stats):
     valid_rtts = [r for r in rtt_stats if r is not None]
@@ -110,50 +142,89 @@ def print_info(ip, rtt_stats):
     else:
         print()
 
+if len(sys.argv) < 2:
+    print("Please provide a website to trace")
+    sys.exit(1)
+
 # socket set up
 send_tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
 send_tcp_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
 recv_icmp_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
 recv_tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
-recv_icmp_sock.settimeout(2.0)
 
 hostname = sys.argv[1]
 
 src_ip = get_outbound_ip()
-src_port = 40001
+src_port = get_ephemeral_port()
 des_ip = socket.gethostbyname(hostname)
 des_port = 80
 
-print("[Destination -", des_ip, "]", sep="")
+print("[Destination - ", des_ip, "]", sep="")
+total_hops = 0
 
 for i in range(1, 31) :
-    syn_pkt = create_tcp_syn_packet(src_ip, des_ip, src_port, des_port, i)
-
     rttOS = []
     router_ip = None
+    reached = False
 
     for j in range(3):
+        syn_pkt = create_tcp_syn_packet(src_ip, des_ip, src_port, des_port, i)
         send_tcp_sock.sendto(syn_pkt, (des_ip, des_port))
-        t0 = time.time()
-        try:
-            icmp_msg, icmp_addr = recv_icmp_sock.recvfrom(1024)
-            t1 = time.time()
+        t0 = time.monotonic()
+        deadline = t0 + 2.0  # 2s per probe
 
-            #Parse all information to be used later
-            outer_ip = parse_ip_header(icmp_msg)
-            icmp_header = parse_icmp_header(icmp_msg[20:])
-            inner_ip = parse_ip_header(icmp_msg[28:])
-            tcp_header = parse_tcp_header(icmp_msg[48:])
+        while time.monotonic() < deadline:
+            kind, pkt = recv_one_reply(recv_icmp_sock, recv_tcp_sock, deadline)
 
-            #Calculate RTT
-            rtt = (t1 - t0) * 1000
+            rtt = None
+            hop_ip = None
+            if kind == 'timeout':
+                print(" * ", end=" ")
+                sys.stdout.flush()  # to avoid the buffering
+                break
 
-            #Adding for later use
-            rttOS.append(rtt)
-            router_ip = outer_ip['src']
+            if kind == 'icmp':
+                # Parse all information to be used later
+                outer_ip = parse_ip_header(pkt)
+                icmp_header = parse_icmp_header(pkt[outer_ip['ihl']:])
+                inner_ip = parse_ip_header(pkt[outer_ip['ihl'] + 8:])
+                tcp_header = parse_tcp_header(pkt[outer_ip['ihl'] + 8 + inner_ip['ihl']:])
 
-        except socket.timeout:
-            print(" * ", end=" ")
-            sys.stdout.flush() # to avoid the buffering
+                if is_matching_pkt(inner_ip['src'], src_ip,
+                                          inner_ip['dst'], des_ip,
+                                          tcp_header['src_port'] , src_port,
+                                          tcp_header['dst_port'], des_port):
+                    #Calculate rtt
+                    rtt = (time.monotonic() - t0) * 1000
+                    hop_ip = outer_ip['src']
+                    if icmp_header['type'] == 11:
+                        reached = False
+                        break
 
-        print_info(router_ip, rttOS)
+            if kind == 'tcp':
+                outer_ip = parse_ip_header(pkt)
+                full_tcp_header = parse_full_tcp_header(pkt[outer_ip['ihl']:])
+
+                if (is_matching_pkt(outer_ip['src'], des_ip,
+                                       outer_ip['dst'], src_ip,
+                                       full_tcp_header['src_port'], des_port,
+                                       full_tcp_header['dst_port'], src_port)):
+                    flags = full_tcp_header['flags']
+                    # if (flags & 0x04) or (flags & 0x18):  # RST or SYN+ACK
+                    rtt = (time.monotonic() - t0) * 1000.0
+                    hop_ip = des_ip
+                    reached = True
+                    break
+
+        # Adding for later use
+        rttOS.append(rtt)
+        router_ip = hop_ip
+
+    total_hops += 1
+    print_info(router_ip, rttOS)
+    if reached:
+        break
+
+print("-" * 75)
+print("Total hops: ", total_hops)
+
