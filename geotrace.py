@@ -4,7 +4,8 @@ import sys
 import time
 import select
 
-import json, ipaddress
+import requests
+import ipaddress
 
 
 # checksum functions needed for calculation checksum, taken from https://gist.github.com/anuflo/03318d9204bedc349f840175e46823f4
@@ -134,13 +135,37 @@ def recv_one_reply(recv_icmp_sock, recv_tcp_sock, deadline):
 def print_info(ip, rtt_stats):
     valid_rtts = [r for r in rtt_stats if r is not None]
     if valid_rtts:
+        geoloc = get_geoloc(ip)
         min_rtt = min(valid_rtts)
         avg_rtt = sum(valid_rtts) / len(valid_rtts)
         max_rtt = max(valid_rtts)
-        print(f"Hop {i}: {ip} – min/avg/max RTT = "
+        print(f"Hop {i}: {ip} ({geoloc}) – min/avg/max RTT = "
               f"{min_rtt:.1f} / {avg_rtt:.1f} / {max_rtt:.1f} ms")
     else:
         print()
+
+
+def get_geoloc(ip):
+    if ipaddress.ip_address(ip).is_private:
+        pub_ip = requests.get("https://api.ipify.org").text
+        url = f"http://ip-api.com/json/{pub_ip}?fields=country"
+        res = requests.get(url, timeout=3).json()
+        country = res.get("country", "Unknown")
+        return country + ", Local Router"
+
+    try:
+        url = f"http://ip-api.com/json/{ip}?fields=status,country,org,as"
+        res = requests.get(url, timeout=3)
+        data = res.json()
+        if data["status"] == "success":
+            country = data.get("country", "Unknown")
+            org = data.get("org", "Unknown ISP")
+            asn = data.get("as", "")
+            return f"{country} ISP, {asn} {org}"
+        else:
+            return "Unknown, Unknown"
+    except Exception:
+        return "Failed to lookup geolocation"
 
 if len(sys.argv) < 2:
     print("Please provide a website to trace")
@@ -210,11 +235,11 @@ for i in range(1, 31) :
                                        full_tcp_header['src_port'], des_port,
                                        full_tcp_header['dst_port'], src_port)):
                     flags = full_tcp_header['flags']
-                    # if (flags & 0x04) or (flags & 0x18):  # RST or SYN+ACK
-                    rtt = (time.monotonic() - t0) * 1000.0
-                    hop_ip = des_ip
-                    reached = True
-                    break
+                    if (flags & 0x04) or (flags & 0x18):  # RST or SYN+ACK
+                        rtt = (time.monotonic() - t0) * 1000.0
+                        hop_ip = des_ip
+                        reached = True
+                        break
 
         # Adding for later use
         rttOS.append(rtt)
